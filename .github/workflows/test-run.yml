@@ -43,7 +43,7 @@ jobs:
           - { part: windows, runner: windows-2025 }
           - { part: mac-app, runner: macos-26 }
           - { part: native-lint, runner: macos-26 }
-          - { part: ios, runner: macos-26 }
+          - { part: ios, runner: macos-27 }
     env:
       SHA: ${{ inputs.sha }}
       PART: ${{ matrix.part }}
@@ -135,6 +135,7 @@ jobs:
               check "same lint, older Android linter" 'mkdir -p "$RUNNER_TEMP/k" && curl -fsSLo "$RUNNER_TEMP/k/ktlint" https://github.com/pinterest/ktlint/releases/download/1.8.0/ktlint && chmod +x "$RUNNER_TEMP/k/ktlint" && PATH="$RUNNER_TEMP/k:$PATH" vp run lint:mobile' ;;
             ios)
               check "iPhone app prepare" 'npm i -g bun >/dev/null && cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
+              export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
               check "iPhone app build, simulator" 'cd apps/mobile-nitro/ios && xcodebuild -workspace ReactNitro.xcworkspace -scheme ReactNitro -sdk iphonesimulator -configuration Debug -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO build' ;;
             android)
               check "Android app prepare" 'npm i -g bun >/dev/null && cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
