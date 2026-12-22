@@ -43,13 +43,13 @@ jobs:
           - { part: windows, runner: windows-2025 }
           - { part: mac-app, runner: macos-26 }
           - { part: native-lint, runner: macos-26 }
-          - { part: ios, runner: macos-27 }
+          - { part: ios, runner: xcode-27 }
     env:
       SHA: ${{ inputs.sha }}
       PART: ${{ matrix.part }}
       RUN: ${{ !inputs.only || contains(format(' {0} ', inputs.only), format(' {0} ', matrix.part)) }}
       FLEET_SKIP_KNOWN_FAILURES: "1"
-      NODE_OPTIONS: ${{ startsWith(matrix.runner, 'macos') && '--max-old-space-size=5120' || '--max-old-space-size=8192' }}
+      NODE_OPTIONS: ${{ (startsWith(matrix.runner, 'macos') || matrix.runner == 'xcode-27') && '--max-old-space-size=5120' || '--max-old-space-size=8192' }}
     defaults:
       run:
         shell: bash
