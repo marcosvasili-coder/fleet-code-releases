@@ -1,0 +1,115 @@
+name: Server build
+
+# Manual only. Builds the two Linux server archives from the private source.
+# The log stays deliberately quiet; full output is uploaded encrypted.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        required: true
+        type: string
+      sha:
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  linux:
+    name: Server ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x64, runner: ubuntu-24.04, rt: x86_64-unknown-linux-gnu }
+          - { arch: arm64, runner: ubuntu-24.04-arm, rt: aarch64-unknown-linux-gnu }
+    env:
+      VERSION: ${{ inputs.version }}
+      SHA: ${{ inputs.sha }}
+      A: ${{ matrix.arch }}
+      RT: ${{ matrix.rt }}
+    steps:
+      - name: Fetch source
+        env:
+          TOKEN: ${{ secrets.M3CODE_READ_TOKEN }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad input"; exit 1; }
+          [ -n "$TOKEN" ] || { echo "read token is missing"; exit 1; }
+          git init -q "$RUNNER_TEMP/src"; cd "$RUNNER_TEMP/src"
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0); echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 https://github.com/marcosvasili-coder/m3code.git "$SHA" >/dev/null 2>&1 || { echo "could not fetch the source"; exit 1; }
+          git checkout -q FETCH_HEAD; rm -rf .git
+      - name: Build
+        run: |
+          cat > "$RUNNER_TEMP/build.sh" <<'S'
+          set -euxo pipefail
+          cd "$RUNNER_TEMP/src"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf libsecret-1-dev pkg-config jq
+          node_version=$(jq -r .engines.node package.json)
+          case "$A" in x64) na=x64 ;; *) na=arm64 ;; esac
+          curl -fsSL "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-$na.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
+          export PATH="$RUNNER_TEMP/node-v$node_version-linux-$na/bin:$PATH"
+          npm i -g "pnpm@$(jq -r .packageManager package.json | cut -d@ -f2 | cut -d+ -f1)"
+          export NODE_OPTIONS=--max-old-space-size=4096
+          pnpm install --frozen-lockfile
+          node scripts/update-release-package-versions.ts "$VERSION"
+          export PATH="$PWD/node_modules/.bin:$PATH"
+          vp run build:desktop
+          rustup target add "$RT"
+          cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "$RT"
+          node apps/server/scripts/cli.ts build-exe --verbose
+          mkdir -p "$RUNNER_TEMP/rm/linux-$A"
+          cp "native/resource-monitor/target/$RT/release/t3-resource-monitor" "$RUNNER_TEMP/rm/linux-$A/"
+          node scripts/build-cli-archive.ts --platform linux --arch "$A" --version "$VERSION" --resource-monitor-dir "$RUNNER_TEMP/rm" --output-dir release-cli
+          node scripts/smoke-cli-archive.ts --archive release-cli/* --expect-version "$VERSION"
+          mkdir -p "$RUNNER_TEMP/out"
+          cp release-cli/* "$RUNNER_TEMP/out/"
+          S
+          if bash "$RUNNER_TEMP/build.sh" > "$RUNNER_TEMP/build.log" 2>&1; then echo "build passed"; else echo "build failed"; exit 1; fi
+      - name: Lock the full log
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/build.log" ] || exit 0
+          cat > "$RUNNER_TEMP/log.crt" <<'C'
+          -----BEGIN CERTIFICATE-----
+          MIIEFTCCAn2gAwIBAgIUQXGf+O03pnE50Rn3n2L3/XL/5zowDQYJKoZIhvcNAQEL
+          BQAwGjEYMBYGA1UEAwwPZmxlZXQtYnVpbGQtbG9nMB4XDTI2MTIyMjA3NDU0OVoX
+          DTI3MDEyMTA3NDU0OVowGjEYMBYGA1UEAwwPZmxlZXQtYnVpbGQtbG9nMIIBojAN
+          BgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArOV1Kgf7qJc+R4EwqbZilidI7yNL
+          +RxJl2/CJNoWAyXxTOZA5d8c/EFxLWllDB4bM437Beuayqp/J8vTDkiGGFJRxGkM
+          0o0kLf20GSsimYydbXI/bY/qjw0Hm7GyyA3Pr+pnuFn102rWMTAIFIzCTR0CeFYY
+          BLFSWheSB8+N5OJ4yEqJMIB1HraZvN7a3RhpfS8+Mae5FH11SrdzIb0SRxLqw/Od
+          Quz9hMufCNKjTbnNkFJvGmyTS6mOPygXD8uynQ/kECtdYXTIoYVIhGlJrCjUQ+jJ
+          vYawIK2t85vJKk1OmhisvWv7YrwdX5CeJjM4liWsKT8+gMiRpHsYQZ/Q+Za/RK2u
+          YZlTdoMCbRgrRl5QDV/V/FKHOmnohivizdEei4nMkYkD6JC6ApPSCV7vLeT3Yuqj
+          I7J/ANxNsKpCPlZC0tIG4S5YRI8lnuuQpyfeRsCcguuwbFCgdGo4O85EL0jExWDm
+          iLbd4pDxNSRAxoF47y6mGONVzkZ7n/0eNqqzAgMBAAGjUzBRMB0GA1UdDgQWBBQO
+          +fjDixCFjFRrSeS+4ByTmYPO6jAfBgNVHSMEGDAWgBQO+fjDixCFjFRrSeS+4ByT
+          mYPO6jAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQB9xVBIHbJ/
+          6XkpXbkHks3i+yadFMaAnc4LkedJRzBLHmmmN7s9w402mSgiukzUxdhYTm4cJwqM
+          g65frs9KxoXZliSzdWnY7DH0pfzqaDNCv7HiiDc6HxW7fqB2fYXmLZ2OZU4Ne1L8
+          irvkBRHRCRS5JKHKxOa519Z/xFS5/64HNXNPZepPAWUl+1vd1Ek4q6qx8FDnoL38
+          lwldVMWYeh71FFycKF/0qlGa7kfjsdZl+Nixqgz/X99akX0dsG1HCg5K9BDFHLM3
+          SYC4ZkDUG2WCWjO3b8LWswxcFSQJxxzUcDsnRqZCpm65YsCQi7tVWQxBhABSwR7q
+          jP+tUbXNx4pK/I3XX30r6if7OzeKFpbOD9vahh50lDaJwFaKjwbSIRWwX7CSN0ec
+          5dEMT8NV50/8rpA5E6Su1kQPxDhEq6HjyeaVOONomvf05T6sp0VXhp7ypq9xv+6H
+          zZIP3cH8EhAE7uzFZxScm4ZI3l17pwK6i+ZV78v+O3CUHKaAffeX2zU=
+          -----END CERTIFICATE-----
+          C
+          sed -i 's/^ *//' "$RUNNER_TEMP/log.crt"
+          openssl smime -encrypt -binary -aes256 -outform DER -in "$RUNNER_TEMP/build.log" -out "$RUNNER_TEMP/build-$A.log.enc" "$RUNNER_TEMP/log.crt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: log-${{ matrix.arch }}
+          path: ${{ runner.temp }}/build-${{ matrix.arch }}.log.enc
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: server-${{ matrix.arch }}
+          path: ${{ runner.temp }}/out/*
+          if-no-files-found: error
+          retention-days: 1
