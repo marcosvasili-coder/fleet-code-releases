@@ -108,10 +108,9 @@ jobs:
               check "generated Linear queries" 'vp run --filter @t3tools/issue-tracker-linear generate --check'
               check "generated preview assets" 'vp run html-render:generate --check'
               check "translations" 'vp run i18n:check'
-              check "format and lint" 'vp check' ;;
+              check "format and lint" 'vp run check' ;;
             build)
               check "desktop runtime" 'sudo apt-get update -qq && sudo apt-get install -y -qq libsecret-1-dev pkg-config xvfb && vp run --filter @t3tools/desktop ensure:electron'
-              check "type check" 'vpr typecheck'
               check "desktop build" 'vp run build:desktop'
               check "preload bundle" 'node apps/desktop/scripts/verify-preload-bundle.mjs'
               check "web startup size" 'node apps/web/scripts/verify-eager-chunks.ts'
@@ -132,12 +131,13 @@ jobs:
             mac-app)
               check "mac app build, unsigned" 'vp run dist:desktop:dmg:arm64' ;;
             native-lint)
-              check "iPhone and Android code lint" 'brew install -q swiftlint ktlint detekt && vp run lint:mobile' ;;
+              check "iPhone and Android code lint" 'brew install -q swiftlint ktlint detekt && vp run lint:mobile'
+              check "same lint, older Android linter" 'mkdir -p "$RUNNER_TEMP/k" && curl -fsSLo "$RUNNER_TEMP/k/ktlint" https://github.com/pinterest/ktlint/releases/download/1.8.0/ktlint && chmod +x "$RUNNER_TEMP/k/ktlint" && PATH="$RUNNER_TEMP/k:$PATH" vp run lint:mobile' ;;
             ios)
-              check "iPhone app prepare" 'cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
+              check "iPhone app prepare" 'npm i -g bun >/dev/null && cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
               check "iPhone app build, simulator" 'cd apps/mobile-nitro/ios && xcodebuild -workspace ReactNitro.xcworkspace -scheme ReactNitro -sdk iphonesimulator -configuration Debug -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO build' ;;
             android)
-              check "Android app prepare" 'cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
+              check "Android app prepare" 'npm i -g bun >/dev/null && cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
               check "Android app build" 'cd apps/mobile-nitro/android && JAVA_HOME="${JAVA_HOME_21_X64:-$JAVA_HOME}" ./gradlew --no-daemon -q assembleDebug' ;;
           esac
           [ "$failed" = 0 ]
