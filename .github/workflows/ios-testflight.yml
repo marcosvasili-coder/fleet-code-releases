@@ -1,0 +1,109 @@
+name: iPhone TestFlight
+
+# Manual only. Builds the private source and uploads it to TestFlight. The App Store Connect key
+# is written only for the signing step and removed after it. No app file is kept here, and the
+# full log is uploaded encrypted.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency: testflight
+
+jobs:
+  testflight:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    env:
+      SHA: ${{ inputs.sha }}
+      NODE_OPTIONS: --max-old-space-size=5120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Fetch source
+        env:
+          TOKEN: ${{ secrets.M3CODE_READ_TOKEN }}
+        run: |
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad input"; exit 1; }
+          [ -n "$TOKEN" ] || { echo "read token is missing"; exit 1; }
+          git init -q src; cd src
+          git config core.autocrlf false; git config core.longpaths true
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n'); echo "::add-mask::$auth"
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 2 https://github.com/marcosvasili-coder/m3code.git "$SHA" >/dev/null 2>&1 || { echo "could not fetch the source"; exit 1; }
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout -q FETCH_HEAD >/dev/null 2>&1 || { echo "could not check out"; exit 1; }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: src/package.json
+          package-manager-cache: false
+      - name: Prepare
+        run: |
+          cd src
+          {
+            npm i -g bun "pnpm@$(node -p 'require("./package.json").packageManager.split("@")[1].split("+")[0]')"
+            pnpm install --frozen-lockfile
+            export PATH="$PWD/node_modules/.bin:$PATH"
+            cd apps/mobile-nitro
+            bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare
+          } > "$RUNNER_TEMP/full.log" 2>&1 < /dev/null || { echo "prepare failed"; exit 1; }
+      - name: Build and upload
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          [ -n "$ASC_KEY_P8" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] || { echo "signing key is missing"; exit 1; }
+          key="$RUNNER_TEMP/AuthKey.p8"; trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key")
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          cd src/apps/mobile-nitro
+          team=$(grep -m1 -oE 'DEVELOPMENT_TEAM = [A-Z0-9]+' ios/ReactNitro.xcodeproj/project.pbxproj | awk '{print $3}')
+          printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>teamID</key><string>%s</string><key>signingStyle</key><string>automatic</string><key>manageAppVersionAndBuildNumber</key><false/></dict></plist>' "$team" > "$RUNNER_TEMP/export.plist"
+          xcodebuild -project ios/ReactNitro.xcodeproj -scheme ReactNitro -configuration Release -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/app.xcarchive" "${auth[@]}" archive >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "build failed"; exit 1; }
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "upload failed"; exit 1; }
+          echo "uploaded to TestFlight"
+      - name: Lock the full log
+        if: always()
+        run: |
+          [ -f "$RUNNER_TEMP/full.log" ] || exit 0
+          cat > "$RUNNER_TEMP/log.crt" <<'C'
+          -----BEGIN CERTIFICATE-----
+          MIIEFTCCAn2gAwIBAgIUQXGf+O03pnE50Rn3n2L3/XL/5zowDQYJKoZIhvcNAQEL
+          BQAwGjEYMBYGA1UEAwwPZmxlZXQtYnVpbGQtbG9nMB4XDTI2MTIyMjA3NDU0OVoX
+          DTI3MDEyMTA3NDU0OVowGjEYMBYGA1UEAwwPZmxlZXQtYnVpbGQtbG9nMIIBojAN
+          BgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEArOV1Kgf7qJc+R4EwqbZilidI7yNL
+          +RxJl2/CJNoWAyXxTOZA5d8c/EFxLWllDB4bM437Beuayqp/J8vTDkiGGFJRxGkM
+          0o0kLf20GSsimYydbXI/bY/qjw0Hm7GyyA3Pr+pnuFn102rWMTAIFIzCTR0CeFYY
+          BLFSWheSB8+N5OJ4yEqJMIB1HraZvN7a3RhpfS8+Mae5FH11SrdzIb0SRxLqw/Od
+          Quz9hMufCNKjTbnNkFJvGmyTS6mOPygXD8uynQ/kECtdYXTIoYVIhGlJrCjUQ+jJ
+          vYawIK2t85vJKk1OmhisvWv7YrwdX5CeJjM4liWsKT8+gMiRpHsYQZ/Q+Za/RK2u
+          YZlTdoMCbRgrRl5QDV/V/FKHOmnohivizdEei4nMkYkD6JC6ApPSCV7vLeT3Yuqj
+          I7J/ANxNsKpCPlZC0tIG4S5YRI8lnuuQpyfeRsCcguuwbFCgdGo4O85EL0jExWDm
+          iLbd4pDxNSRAxoF47y6mGONVzkZ7n/0eNqqzAgMBAAGjUzBRMB0GA1UdDgQWBBQO
+          +fjDixCFjFRrSeS+4ByTmYPO6jAfBgNVHSMEGDAWgBQO+fjDixCFjFRrSeS+4ByT
+          mYPO6jAPBgNVHRMBAf8EBTADAQH/MA0GCSqGSIb3DQEBCwUAA4IBgQB9xVBIHbJ/
+          6XkpXbkHks3i+yadFMaAnc4LkedJRzBLHmmmN7s9w402mSgiukzUxdhYTm4cJwqM
+          g65frs9KxoXZliSzdWnY7DH0pfzqaDNCv7HiiDc6HxW7fqB2fYXmLZ2OZU4Ne1L8
+          irvkBRHRCRS5JKHKxOa519Z/xFS5/64HNXNPZepPAWUl+1vd1Ek4q6qx8FDnoL38
+          lwldVMWYeh71FFycKF/0qlGa7kfjsdZl+Nixqgz/X99akX0dsG1HCg5K9BDFHLM3
+          SYC4ZkDUG2WCWjO3b8LWswxcFSQJxxzUcDsnRqZCpm65YsCQi7tVWQxBhABSwR7q
+          jP+tUbXNx4pK/I3XX30r6if7OzeKFpbOD9vahh50lDaJwFaKjwbSIRWwX7CSN0ec
+          5dEMT8NV50/8rpA5E6Su1kQPxDhEq6HjyeaVOONomvf05T6sp0VXhp7ypq9xv+6H
+          zZIP3cH8EhAE7uzFZxScm4ZI3l17pwK6i+ZV78v+O3CUHKaAffeX2zU=
+          -----END CERTIFICATE-----
+          C
+          sed -i.bak 's/^ *//' "$RUNNER_TEMP/log.crt"
+          openssl smime -encrypt -binary -aes256 -outform DER -in "$RUNNER_TEMP/full.log" -out "$RUNNER_TEMP/testflight.log.enc" "$RUNNER_TEMP/log.crt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: log-testflight
+          path: ${{ runner.temp }}/testflight.log.enc
+          retention-days: 1
+          if-no-files-found: ignore
