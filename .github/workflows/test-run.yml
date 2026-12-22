@@ -1,12 +1,16 @@
 name: Test run
 
-# Manual only. Runs the tests of the private source. The log stays deliberately
-# quiet; full output is uploaded encrypted.
+# Manual only. Runs the checks of the private source on standard runners. The log
+# stays deliberately quiet; full output is uploaded encrypted. No builds are kept.
 on:
   workflow_dispatch:
     inputs:
       sha:
         required: true
+        type: string
+      only:
+        description: Space separated parts to run; empty runs all
+        required: false
         type: string
 
 permissions: {}
@@ -14,70 +18,133 @@ permissions: {}
 jobs:
   test:
     name: ${{ matrix.part }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        part: [packages, web-1, web-2, server-1, server-2, server-3, server-4, server-5, server-6, server-7, server-8]
+        include:
+          - { part: packages, runner: ubuntu-24.04 }
+          - { part: web-1, runner: ubuntu-24.04 }
+          - { part: web-2, runner: ubuntu-24.04 }
+          - { part: server-1, runner: ubuntu-24.04 }
+          - { part: server-2, runner: ubuntu-24.04 }
+          - { part: server-3, runner: ubuntu-24.04 }
+          - { part: server-4, runner: ubuntu-24.04 }
+          - { part: server-5, runner: ubuntu-24.04 }
+          - { part: server-6, runner: ubuntu-24.04 }
+          - { part: server-7, runner: ubuntu-24.04 }
+          - { part: server-8, runner: ubuntu-24.04 }
+          - { part: lint, runner: ubuntu-24.04 }
+          - { part: build, runner: ubuntu-24.04 }
+          - { part: fork, runner: ubuntu-24.04 }
+          - { part: rust, runner: ubuntu-24.04 }
+          - { part: android, runner: ubuntu-24.04 }
+          - { part: windows, runner: windows-2025 }
+          - { part: mac-app, runner: macos-26 }
+          - { part: native-lint, runner: macos-26 }
+          - { part: ios, runner: macos-26 }
     env:
       SHA: ${{ inputs.sha }}
       PART: ${{ matrix.part }}
+      RUN: ${{ !inputs.only || contains(format(' {0} ', inputs.only), format(' {0} ', matrix.part)) }}
       FLEET_SKIP_KNOWN_FAILURES: "1"
+      NODE_OPTIONS: ${{ startsWith(matrix.runner, 'macos') && '--max-old-space-size=5120' || '--max-old-space-size=8192' }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Fetch source
+        if: env.RUN == 'true'
         env:
           TOKEN: ${{ secrets.M3CODE_READ_TOKEN }}
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad input"; exit 1; }
           [ -n "$TOKEN" ] || { echo "read token is missing"; exit 1; }
-          git init -q "$RUNNER_TEMP/src"; cd "$RUNNER_TEMP/src"
-          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0); echo "::add-mask::$auth"
+          git init -q src; cd src
+          git config core.autocrlf false; git config core.longpaths true
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\r\n'); echo "::add-mask::$auth"
           git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 2 https://github.com/marcosvasili-coder/m3code.git "$SHA" >/dev/null 2>&1 || { echo "could not fetch the source"; exit 1; }
-          git checkout -q FETCH_HEAD
-      - name: Test
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git checkout -q FETCH_HEAD >/dev/null 2>&1 || { echo "could not check out"; exit 1; }
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        if: env.RUN == 'true'
+        with:
+          node-version-file: src/package.json
+          package-manager-cache: false
+      - name: Check
+        if: env.RUN == 'true'
         run: |
-          cat > "$RUNNER_TEMP/test.sh" <<'S'
-          set -euxo pipefail
-          cd "$RUNNER_TEMP/src"
-          node_version=$(jq -r .engines.node package.json)
-          curl -fsSL "https://nodejs.org/dist/v$node_version/node-v$node_version-linux-x64.tar.xz" | tar -xJ -C "$RUNNER_TEMP"
-          export PATH="$RUNNER_TEMP/node-v$node_version-linux-x64/bin:$PATH"
-          npm i -g "pnpm@$(jq -r .packageManager package.json | cut -d@ -f2 | cut -d+ -f1)"
-          if [ "$PART" = packages ]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq libsecret-1-dev pkg-config
-          fi
-          pnpm install --frozen-lockfile
+          cat > "$RUNNER_TEMP/lib.sh" <<'S'
+          : > "$RUNNER_TEMP/full.log"
+          failed=0
+          check() {
+            local start=$SECONDS result=passed
+            echo "=== $1" >> "$RUNNER_TEMP/full.log"
+            bash -euo pipefail -c "$2" > "$RUNNER_TEMP/one.log" 2>&1 < /dev/null || { result=failed; failed=1; }
+            cat "$RUNNER_TEMP/one.log" >> "$RUNNER_TEMP/full.log"
+            sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/one.log" | grep -oE '(Test Files|Tests) +([0-9]+ (failed|passed|skipped|todo)[ |]*)+' | awk '{print "COUNT " $0}' || true
+            echo "CHECK|$1|$result|$((SECONDS-start))"
+          }
+          S
+          . "$RUNNER_TEMP/lib.sh"
+          cd src
+          check install 'npm i -g "pnpm@$(node -p "require(\"./package.json\").packageManager.split(\"@\")[1].split(\"+\")[0]")" && pnpm install --frozen-lockfile'
           export PATH="$PWD/node_modules/.bin:$PATH"
           case "$PART" in
             packages)
-              vp run --filter @t3tools/desktop ensure:electron
-              python3 -B .github/scripts/stage-preview-bundle.test.py
-              node --test .github/scripts/*.test.cjs
-              vp run --parallel --concurrency-limit 4 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' test
-              ;;
+              check "desktop runtime" 'sudo apt-get update -qq && sudo apt-get install -y -qq libsecret-1-dev pkg-config && vp run --filter @t3tools/desktop ensure:electron'
+              check "release script tests" 'python3 -B .github/scripts/stage-preview-bundle.test.py && node --test .github/scripts/*.test.cjs'
+              check "package tests" "pnpm -r --no-bail --workspace-concurrency=4 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' run test" ;;
             web-*)
-              node apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium
-              vp run --filter @t3tools/web test --shard "${PART#web-}/2"
-              ;;
+              check "web tests" 'node apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium && vp run --filter @t3tools/web test --shard "${PART#web-}/2"' ;;
             server-*)
-              node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
-              vp run test:cached -- --shard "${PART#server-}/8" --concurrency 4 \
-                --uncached apps/server/benchmarks/transferBudgetV2.integration.test.ts \
-                --uncached apps/server/benchmarks/wireTransferBenchmark.integration.test.ts \
-                --verify-hits 1 apps/server
-              ;;
+              check "server tests" 'node apps/server/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium && vp run test:cached -- --shard "${PART#server-}/8" --concurrency 4 --uncached apps/server/benchmarks/transferBudgetV2.integration.test.ts --uncached apps/server/benchmarks/wireTransferBenchmark.integration.test.ts --verify-hits 1 apps/server' ;;
+            lint)
+              check "desktop runtime" 'vp run --filter @t3tools/desktop ensure:electron'
+              check "unused code" 'vp run knip:check'
+              check "generated GitHub queries" 'vp run --filter @t3tools/source-control-github generate --check'
+              check "generated Expo queries" 'vp run --filter t3 generate --check'
+              check "generated Linear queries" 'vp run --filter @t3tools/issue-tracker-linear generate --check'
+              check "generated preview assets" 'vp run html-render:generate --check'
+              check "translations" 'vp run i18n:check'
+              check "format and lint" 'vp check' ;;
+            build)
+              check "desktop runtime" 'sudo apt-get update -qq && sudo apt-get install -y -qq libsecret-1-dev pkg-config xvfb && vp run --filter @t3tools/desktop ensure:electron'
+              check "type check" 'vpr typecheck'
+              check "desktop build" 'vp run build:desktop'
+              check "preload bundle" 'node apps/desktop/scripts/verify-preload-bundle.mjs'
+              check "web startup size" 'node apps/web/scripts/verify-eager-chunks.ts'
+              check "server single file" 'node apps/server/scripts/cli.ts build-exe && apps/server/dist-exe/t3 --version'
+              check "desktop app opens" 'xvfb-run -a node scripts/smoke-desktop-app.ts --executable "$(node -p "require(\"./apps/desktop/node_modules/electron\")")" --app apps/desktop --artifacts-dir "$RUNNER_TEMP/smoke"'
+              check "web app opens" 'node apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium && node apps/web/scripts/verify-built-boot.ts' ;;
+            fork)
+              check "fork features present" 'bash scripts/check-fork-invariants.sh'
+              check "fork safety checks" 'node scripts/fork-checks/run.ts'
+              check "type check one by one" 'bash scripts/typecheck-all.sh'
+              check "release rehearsal" 'node scripts/release-smoke.ts' ;;
+            rust)
+              check "rust format" 'for c in resource-monitor kde-snap-shot hyprland-snap-shot; do cargo fmt --manifest-path native/$c/Cargo.toml -- --check; done'
+              check "rust tests" 'for c in resource-monitor kde-snap-shot hyprland-snap-shot; do cargo test --locked --manifest-path native/$c/Cargo.toml; done' ;;
+            windows)
+              check "desktop runtime" 'vp run --filter @t3tools/desktop ensure:electron'
+              check "windows tests" "pnpm -r --no-bail --workspace-concurrency=4 --filter '!t3' --filter '!@t3tools/monorepo' run test" ;;
+            mac-app)
+              check "mac app build, unsigned" 'vp run dist:desktop:dmg:arm64' ;;
+            native-lint)
+              check "iPhone and Android code lint" 'brew install -q swiftlint ktlint detekt && vp run lint:mobile' ;;
+            ios)
+              check "iPhone app prepare" 'cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
+              check "iPhone app build, simulator" 'cd apps/mobile-nitro/ios && xcodebuild -workspace ReactNitro.xcworkspace -scheme ReactNitro -sdk iphonesimulator -configuration Debug -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO build' ;;
+            android)
+              check "Android app prepare" 'cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
+              check "Android app build" 'cd apps/mobile-nitro/android && JAVA_HOME="${JAVA_HOME_21_X64:-$JAVA_HOME}" ./gradlew --no-daemon -q assembleDebug' ;;
           esac
-          S
-          result=passed
-          bash "$RUNNER_TEMP/test.sh" > "$RUNNER_TEMP/test.log" 2>&1 || result=failed
-          sed 's/\x1b\[[0-9;]*m//g' "$RUNNER_TEMP/test.log" | grep -oE '(Test Files|Tests) +([0-9]+ (failed|passed|skipped|todo)[ |]*)+' || true
-          echo "$PART $result"; [ "$result" = passed ]
+          [ "$failed" = 0 ]
       - name: Lock the full log
-        if: always()
+        if: always() && env.RUN == 'true'
         run: |
-          [ -f "$RUNNER_TEMP/test.log" ] || exit 0
+          [ -f "$RUNNER_TEMP/full.log" ] || exit 0
           cat > "$RUNNER_TEMP/log.crt" <<'C'
           -----BEGIN CERTIFICATE-----
           MIIEFTCCAn2gAwIBAgIUQXGf+O03pnE50Rn3n2L3/XL/5zowDQYJKoZIhvcNAQEL
@@ -104,10 +171,10 @@ jobs:
           zZIP3cH8EhAE7uzFZxScm4ZI3l17pwK6i+ZV78v+O3CUHKaAffeX2zU=
           -----END CERTIFICATE-----
           C
-          sed -i 's/^ *//' "$RUNNER_TEMP/log.crt"
-          openssl smime -encrypt -binary -aes256 -outform DER -in "$RUNNER_TEMP/test.log" -out "$RUNNER_TEMP/$PART.log.enc" "$RUNNER_TEMP/log.crt"
+          sed -i.bak 's/^ *//' "$RUNNER_TEMP/log.crt"
+          openssl smime -encrypt -binary -aes256 -outform DER -in "$RUNNER_TEMP/full.log" -out "$RUNNER_TEMP/$PART.log.enc" "$RUNNER_TEMP/log.crt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && env.RUN == 'true'
         with:
           name: log-${{ matrix.part }}
           path: ${{ runner.temp }}/${{ matrix.part }}.log.enc
