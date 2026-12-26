@@ -9,6 +9,16 @@ on:
       sha:
         required: true
         type: string
+      app:
+        description: iPhone app to upload
+        type: choice
+        options:
+          - nitro
+          - legacy
+        default: nitro
+      legacy_build:
+        description: Build number for the older app
+        type: string
 
 permissions: {}
 
@@ -42,6 +52,7 @@ jobs:
           node-version-file: src/package.json
           package-manager-cache: false
       - name: Prepare
+        if: inputs.app == 'nitro'
         run: |
           cd src
           {
@@ -52,6 +63,7 @@ jobs:
             bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare
           } > "$RUNNER_TEMP/full.log" 2>&1 < /dev/null || { echo "prepare failed"; exit 1; }
       - name: Build and upload
+        if: inputs.app == 'nitro'
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
@@ -68,6 +80,102 @@ jobs:
           xcodebuild -project ios/ReactNitro.xcodeproj -scheme ReactNitro -configuration Release -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/app.xcarchive" "${auth[@]}" archive >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "build failed"; exit 1; }
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "upload failed"; exit 1; }
           echo "uploaded to TestFlight"
+      - name: Prepare older app
+        if: inputs.app == 'legacy'
+        env:
+          BUILD_NUMBER: ${{ inputs.legacy_build }}
+          APP_VARIANT: production
+          T3CODE_IOS_BUNDLE_ID: com.marcosvasili.m3code
+          MOBILE_VERSION_POLICY: appVersion
+          FLEET_CODE_IOS_BUILD: "1"
+          FLEET_CODE_SOURCE_COMMIT: ${{ inputs.sha }}
+          EXPO_NO_GIT_STATUS: "1"
+        run: |
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "invalid legacy build number"; exit 1; }
+          set -euo pipefail
+          (
+            cd src
+            npm i -g bun "pnpm@$(node -p 'require("./package.json").packageManager.split("@")[1].split("+")[0]')"
+            pnpm install --frozen-lockfile
+            export PATH="$PWD/node_modules/.bin:$PATH"
+            export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
+            cd apps/mobile
+            vp exec expo config --type public --json |
+              jq -e --arg bundle "$T3CODE_IOS_BUNDLE_ID" '.ios.bundleIdentifier == $bundle and .updates.enabled == false'
+            vp exec expo prebuild --clean --platform ios --no-install
+            while IFS= read -r -d '' plist; do
+              if plutil -extract CFBundleVersion raw -o /dev/null "$plist"; then
+                plutil -replace CFBundleVersion -string "$BUILD_NUMBER" "$plist"
+              fi
+            done < <(find ios -name Info.plist -print0)
+            pod install --project-directory=ios
+          ) > "$RUNNER_TEMP/full.log" 2>&1
+      - name: Sign and upload older app
+        if: inputs.app == 'legacy'
+        env:
+          BUILD_NUMBER: ${{ inputs.legacy_build }}
+          APP_VARIANT: production
+          T3CODE_IOS_BUNDLE_ID: com.marcosvasili.m3code
+          MOBILE_VERSION_POLICY: appVersion
+          FLEET_CODE_IOS_BUILD: "1"
+          FLEET_CODE_SOURCE_COMMIT: ${{ inputs.sha }}
+          EXPO_NO_GIT_STATUS: "1"
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          (
+            umask 077
+            key="$(mktemp "$RUNNER_TEMP/legacy-key.XXXXXXXX")"
+            trap 'rm -f -- "$key"' EXIT
+            [ -n "$ASC_KEY_P8" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] || exit 1
+            printf '%s\n' "$ASC_KEY_P8" > "$key"
+            unset ASC_KEY_P8
+            export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
+            auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+            cd src/apps/mobile
+            shopt -s nullglob
+            workspaces=(ios/*.xcworkspace)
+            [[ "${#workspaces[@]}" == 1 ]]
+            workspace="${workspaces[0]}"
+            scheme="$(basename "$workspace" .xcworkspace)"
+            archive="$RUNNER_TEMP/legacy.xcarchive"
+            xcodebuild -workspace "$workspace" -scheme "$scheme" -configuration Release \
+              -destination generic/platform=iOS -archivePath "$archive" \
+              DEVELOPMENT_TEAM=865QX569ZB CODE_SIGN_STYLE=Automatic \
+              "CURRENT_PROJECT_VERSION=$BUILD_NUMBER" "${auth[@]}" archive
+            apps=("$archive"/Products/Applications/*.app)
+            [[ "${#apps[@]}" == 1 ]]
+            app="${apps[0]}"
+            bundle="$T3CODE_IOS_BUNDLE_ID"
+            [[ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" == "$bundle" ]]
+            [[ "$(plutil -extract CFBundleVersion raw "$app/Info.plist")" == "$BUILD_NUMBER" ]]
+            for extension in sharing widgets; do
+              verified=false
+              for target in "$app"/PlugIns/*.appex; do
+                if [[ "$(plutil -extract CFBundleIdentifier raw "$target/Info.plist")" == "$bundle.$extension" ]]; then
+                  [[ "$(plutil -extract CFBundleVersion raw "$target/Info.plist")" == "$BUILD_NUMBER" ]]
+                  verified=true
+                  break
+                fi
+              done
+              [[ "$verified" == true ]]
+            done
+            cat > "$RUNNER_TEMP/legacy-export.plist" <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>method</key><string>app-store-connect</string>
+          <key>destination</key><string>upload</string>
+          <key>teamID</key><string>865QX569ZB</string>
+          <key>signingStyle</key><string>automatic</string>
+          <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PLIST
+            xcodebuild -exportArchive -archivePath "$archive" -exportPath "$RUNNER_TEMP/legacy-export" \
+              -exportOptionsPlist "$RUNNER_TEMP/legacy-export.plist" "${auth[@]}"
+          ) >> "$RUNNER_TEMP/full.log" 2>&1
+          echo "Uploaded older app build $BUILD_NUMBER to TestFlight"
       - name: Lock the full log
         if: always()
         run: |
