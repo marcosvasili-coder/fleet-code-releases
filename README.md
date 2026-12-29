@@ -12,6 +12,12 @@ The report gives the initial Git count and, when available, the count after appl
 Fleet Code's standing merge decisions. The count is an estimate of merge work.
 The check runs without dependency installs, builds, tests, or model calls.
 
+If the source fetch or trial merge fails for a selected release, the workflow opens
+the same once-per-release issue with a failure report. If the private source fetch
+fails, check whether the read-only token stored in the repository's
+`M3CODE_READ_TOKEN` Actions secret has expired. Replace an expired token with one
+that has read-only contents access to the private Fleet Code source.
+
 Keep the bot's issue and its title as the record that a version was reported. Closing
 the issue preserves that record. GitHub may disable a public repository's scheduled
 workflows after 60 days without repository activity. If this happens, open

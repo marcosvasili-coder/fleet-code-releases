@@ -12,17 +12,15 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  trial:
+  select:
     if: github.ref_name == github.event.repository.default_branch && github.ref_type == 'branch'
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 5
     permissions:
       contents: read
       issues: read
     outputs:
       tag: ${{ steps.check.outputs.tag }}
-      raw: ${{ steps.merge.outputs.raw }}
-      remaining: ${{ steps.merge.outputs.remaining }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -32,26 +30,41 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/upstream-release-check.py select
+
+  trial:
+    needs: select
+    if: needs.select.outputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      raw: ${{ steps.merge.outputs.raw }}
+      remaining: ${{ steps.merge.outputs.remaining }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - name: Fetch merge base history
-        if: steps.check.outputs.tag != ''
         env:
           SOURCE_TOKEN: ${{ secrets.M3CODE_READ_TOKEN }}
         run: python3 scripts/upstream-release-check.py fetch
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
-        if: steps.check.outputs.tag != ''
         with:
           node-version: '26.15.1'
           package-manager-cache: false
       - name: Count conflicting files
-        if: steps.check.outputs.tag != ''
         id: merge
         env:
-          RELEASE_TAG: ${{ steps.check.outputs.tag }}
+          RELEASE_TAG: ${{ needs.select.outputs.tag }}
         run: python3 scripts/upstream-release-check.py trial
 
   notify:
-    needs: trial
-    if: needs.trial.outputs.raw != ''
+    needs: [select, trial]
+    if: >-
+      always() && needs.select.outputs.tag != '' &&
+      (needs.trial.result == 'failure' ||
+      (needs.trial.result == 'success' && needs.trial.outputs.raw != ''))
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -64,7 +77,8 @@ jobs:
       - name: Assign the release report to the owner
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.trial.outputs.tag }}
+          RELEASE_TAG: ${{ needs.select.outputs.tag }}
+          TRIAL_RESULT: ${{ needs.trial.result }}
           RAW_COUNT: ${{ needs.trial.outputs.raw }}
           REMAINING_COUNT: ${{ needs.trial.outputs.remaining }}
         run: python3 scripts/upstream-release-check.py notify

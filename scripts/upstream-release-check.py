@@ -165,19 +165,25 @@ def merge_release(scratch, tag):
 
 
 def notify(tag):
-    raw = os.environ["RAW_COUNT"]
-    remaining = os.environ["REMAINING_COUNT"]
-    if not re.fullmatch(r"[0-9]+", raw) or (remaining and not re.fullmatch(r"[0-9]+", remaining)):
-        raise ValueError("Unexpected conflict count")
+    body = f"[T3 Code {tag}](https://github.com/{UPSTREAM}/releases/tag/{tag})\n\n"
+    result = os.environ["TRIAL_RESULT"]
+    if result == "failure":
+        body += "The trial merge check failed. See the failed step in the workflow run."
+    elif result == "success":
+        raw = os.environ["RAW_COUNT"]
+        remaining = os.environ["REMAINING_COUNT"]
+        if not re.fullmatch(r"[0-9]+", raw) or (remaining and not re.fullmatch(r"[0-9]+", remaining)):
+            raise ValueError("Unexpected conflict count")
+        body += f"Files in conflict in the trial merge: **{raw}**.\n\n"
+        if remaining:
+            body += f"Files still in conflict after standing decisions (if needed): **{remaining}**."
+        else:
+            body += "The standing decision pass failed. The initial Git count is shown above."
+    else:
+        raise ValueError("Unexpected trial result")
     if reported(tag):
         return
 
-    body = f"[T3 Code {tag}](https://github.com/{UPSTREAM}/releases/tag/{tag})\n\n"
-    body += f"Files in conflict in the trial merge: **{raw}**.\n\n"
-    if remaining:
-        body += f"Files still in conflict after standing decisions (if needed): **{remaining}**."
-    else:
-        body += "The standing decision pass failed. The initial Git count is shown above."
     repo = os.environ["GITHUB_REPOSITORY"]
     owner = os.environ["GITHUB_REPOSITORY_OWNER"]
     run(["gh", "api", f"repos/{repo}/assignees/{owner}"])
