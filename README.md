@@ -12,14 +12,19 @@ The report gives the initial Git count and, when available, the count after appl
 Fleet Code's standing merge decisions. The count is an estimate of merge work.
 The check runs without dependency installs, builds, tests, or model calls.
 
-If the source fetch or trial merge fails for a selected release, the workflow opens
-the same once-per-release issue with a failure report. If the private source fetch
-fails, check whether the read-only token stored in the repository's
-`M3CODE_READ_TOKEN` Actions secret has expired. Replace an expired token with one
-that has read-only contents access to the private Fleet Code source.
+If the check fails after selecting a release, the workflow opens a failure notice
+with a link to the run. Later runs retry that release while it remains the latest
+stable release. Repeated failures leave the same issue in place. When the check
+succeeds, the workflow replaces the notice with the conflict counts or updates and
+closes it if the release is already integrated.
 
-Keep the bot's issue and its title as the record that a version was reported. Closing
-the issue preserves that record. GitHub may disable a public repository's scheduled
+If the private source fetch fails, check whether the read-only token stored in the
+repository's `M3CODE_READ_TOKEN` Actions secret has expired. Replace an expired
+token with one that has read-only contents access to the private Fleet Code source,
+then use **Run workflow** on the default branch to retry immediately.
+
+Keep the bot's issue, title, and body as the report record. Closing the issue
+preserves that record. GitHub may disable a public repository's scheduled
 workflows after 60 days without repository activity. If this happens, open
 **Actions → Check for a T3 Code release** and choose **Enable workflow**. Use **Run
 workflow** on the default branch to check immediately.

@@ -14,6 +14,8 @@ import tarfile
 UPSTREAM = "pingdotgg/t3code"
 BASE = "refs/heads/trial-base"
 TARGET = "refs/heads/trial-target"
+FAILURE_MARKER = "<!-- upstream-release-check: failure -->"
+LEGACY_FAILURE = "The trial merge check failed. See the failed step in the workflow run."
 
 
 def checked_tag(value):
@@ -29,22 +31,29 @@ def run(args, *, cwd=None, env=None, allowed=(0,)):
     return result
 
 
-def title(tag):
-    return f"T3 Code release {tag} is ready for review"
-
-
-def reported(tag):
+def report_issue(tag):
+    titles = {
+        f"T3 Code release {tag} is ready for review",
+        f"T3 Code release {tag} check failed",
+        f"T3 Code release {tag} is already integrated",
+    }
     repo = os.environ["GITHUB_REPOSITORY"]
     pages = json.loads(run([
         "gh", "api", "--paginate", "--slurp", f"repos/{repo}/issues?state=all&per_page=100",
     ]).stdout)
-    return any(
-        issue["title"] == title(tag)
-        and issue["user"]["login"] == "github-actions[bot]"
-        and "pull_request" not in issue
+    return next((
+        issue
         for page in pages
         for issue in page
-    )
+        if issue["title"] in titles
+        and issue["user"]["login"] == "github-actions[bot]"
+        and "pull_request" not in issue
+    ), None)
+
+
+def is_failure(issue):
+    body = (issue.get("body") or "").rstrip()
+    return body.endswith((FAILURE_MARKER, LEGACY_FAILURE))
 
 
 def output(key, value):
@@ -62,7 +71,8 @@ def select():
     if release["draft"] or release["prerelease"]:
         raise ValueError("Expected a published stable release")
     tag = checked_tag(release["tag_name"])
-    if reported(tag):
+    issue = report_issue(tag)
+    if issue and not is_failure(issue):
         summary(f"T3 Code {tag} was already reported.")
     else:
         output("tag", tag)
@@ -125,6 +135,7 @@ def merge_release(scratch, tag):
     git("update-ref", TARGET, target)
     if git("merge-base", "--is-ancestor", TARGET, BASE, allowed=(0, 1)).returncode == 0:
         summary(f"T3 Code {tag} is already integrated.")
+        output("integrated", "true")
         return
 
     # Extract executable rules from the trusted commit before materializing the merge.
@@ -165,11 +176,28 @@ def merge_release(scratch, tag):
 
 
 def notify(tag):
-    body = f"[T3 Code {tag}](https://github.com/{UPSTREAM}/releases/tag/{tag})\n\n"
     result = os.environ["TRIAL_RESULT"]
+    integrated = result == "success" and os.environ["INTEGRATED"] == "true"
+    existing = report_issue(tag)
+    if existing and (not is_failure(existing) or result == "failure"):
+        return
+    if integrated and not existing:
+        return
+
+    repo = os.environ["GITHUB_REPOSITORY"]
+    run_id = os.environ["GITHUB_RUN_ID"]
+    if not re.fullmatch(r"[0-9]+", run_id):
+        raise ValueError("Unexpected workflow run ID")
+
+    body = f"[T3 Code {tag}](https://github.com/{UPSTREAM}/releases/tag/{tag})\n\n"
     if result == "failure":
-        body += "The trial merge check failed. See the failed step in the workflow run."
+        title = f"T3 Code release {tag} check failed"
+        body += "The release check failed. See the failed step in the workflow run."
+    elif integrated:
+        title = f"T3 Code release {tag} is already integrated"
+        body += f"T3 Code {tag} is already integrated. The release check is complete."
     elif result == "success":
+        title = f"T3 Code release {tag} is ready for review"
         raw = os.environ["RAW_COUNT"]
         remaining = os.environ["REMAINING_COUNT"]
         if not re.fullmatch(r"[0-9]+", raw) or (remaining and not re.fullmatch(r"[0-9]+", remaining)):
@@ -181,17 +209,26 @@ def notify(tag):
             body += "The standing decision pass failed. The initial Git count is shown above."
     else:
         raise ValueError("Unexpected trial result")
-    if reported(tag):
-        return
+    body += f"\n\n[Workflow run](https://github.com/{repo}/actions/runs/{run_id})"
 
-    repo = os.environ["GITHUB_REPOSITORY"]
-    owner = os.environ["GITHUB_REPOSITORY_OWNER"]
-    run(["gh", "api", f"repos/{repo}/assignees/{owner}"])
-    issue = json.loads(run([
-        "gh", "api", "--method", "POST", f"repos/{repo}/issues",
-        "-f", f"title={title(tag)}", "-f", f"body={body}", "-f", f"assignees[]={owner}",
-    ]).stdout)
-    summary(body + f"\n\n[Release report](https://github.com/{repo}/issues/{int(issue['number'])})")
+    issue_body = body
+    if result == "failure":
+        issue_body += f"\n\n{FAILURE_MARKER}"
+    fields = ["-f", f"title={title}", "-f", f"body={issue_body}"]
+    if existing:
+        number = int(existing["number"])
+        if integrated:
+            fields.extend(["-f", "state=closed"])
+        run(["gh", "api", "--method", "PATCH", f"repos/{repo}/issues/{number}", *fields])
+    else:
+        owner = os.environ["GITHUB_REPOSITORY_OWNER"]
+        run(["gh", "api", f"repos/{repo}/assignees/{owner}"])
+        issue = json.loads(run([
+            "gh", "api", "--method", "POST", f"repos/{repo}/issues",
+            *fields, "-f", f"assignees[]={owner}",
+        ]).stdout)
+        number = int(issue["number"])
+    summary(body + f"\n\n[Release report](https://github.com/{repo}/issues/{number})")
 
 
 def main():
