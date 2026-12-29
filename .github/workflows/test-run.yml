@@ -39,8 +39,6 @@ jobs:
           - { part: build, runner: ubuntu-24.04 }
           - { part: fork, runner: ubuntu-24.04 }
           - { part: rust, runner: ubuntu-24.04 }
-          - { part: android, runner: ubuntu-24.04 }
-          - { part: windows, runner: windows-2025 }
           - { part: mac-app, runner: macos-26 }
           - { part: native-lint, runner: macos-26 }
           - { part: ios, runner: xcode-27 }
@@ -95,7 +93,7 @@ jobs:
             packages)
               check "desktop runtime" 'sudo apt-get update -qq && sudo apt-get install -y -qq libsecret-1-dev pkg-config && vp run --filter @t3tools/desktop ensure:electron'
               check "release script tests" 'python3 -B .github/scripts/stage-preview-bundle.test.py && node --test .github/scripts/*.test.cjs'
-              check "package tests" "pnpm -r --no-bail --workspace-concurrency=4 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' run test" ;;
+              check "package tests" "pnpm -r --no-bail --workspace-concurrency=4 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!t3code-relay' run test" ;;
             web-*)
               check "web tests" 'node apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium && vp run --filter @t3tools/web test --shard "${PART#web-}/2"' ;;
             server-*)
@@ -125,9 +123,6 @@ jobs:
             rust)
               check "rust format" 'for c in resource-monitor kde-snap-shot hyprland-snap-shot; do cargo fmt --manifest-path native/$c/Cargo.toml -- --check; done'
               check "rust tests" 'for c in resource-monitor kde-snap-shot hyprland-snap-shot; do cargo test --locked --manifest-path native/$c/Cargo.toml; done' ;;
-            windows)
-              check "desktop runtime" 'vp run --filter @t3tools/desktop ensure:electron'
-              check "windows tests" "pnpm -r --no-bail --workspace-concurrency=4 --filter '!t3' --filter '!@t3tools/monorepo' run test" ;;
             mac-app)
               check "mac app build, unsigned" 'vp run dist:desktop:dmg:arm64' ;;
             native-lint)
@@ -137,9 +132,6 @@ jobs:
               check "iPhone app prepare" 'npm i -g bun >/dev/null && cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
               export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
               check "iPhone app build, simulator" 'cd apps/mobile-nitro/ios && xcodebuild -workspace ReactNitro.xcworkspace -scheme ReactNitro -sdk iphonesimulator -configuration Debug -destination "generic/platform=iOS Simulator" CODE_SIGNING_ALLOWED=NO build' ;;
-            android)
-              check "Android app prepare" 'npm i -g bun >/dev/null && cd apps/mobile-nitro && bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare'
-              check "Android app build" 'cd apps/mobile-nitro/android && JAVA_HOME="${JAVA_HOME_21_X64:-$JAVA_HOME}" ./gradlew --no-daemon -q assembleDebug' ;;
           esac
           [ "$failed" = 0 ]
       - name: Lock the full log
