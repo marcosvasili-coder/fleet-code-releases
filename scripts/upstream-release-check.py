@@ -15,7 +15,6 @@ UPSTREAM = "pingdotgg/t3code"
 BASE = "refs/heads/trial-base"
 TARGET = "refs/heads/trial-target"
 FAILURE_MARKER = "<!-- upstream-release-check: failure -->"
-LEGACY_FAILURE = "The trial merge check failed. See the failed step in the workflow run."
 
 
 def checked_tag(value):
@@ -53,7 +52,7 @@ def report_issue(tag):
 
 def is_failure(issue):
     body = (issue.get("body") or "").rstrip()
-    return body.endswith((FAILURE_MARKER, LEGACY_FAILURE))
+    return body.endswith(FAILURE_MARKER)
 
 
 def output(key, value):
@@ -219,6 +218,12 @@ def notify(tag):
         number = int(existing["number"])
         if integrated:
             fields.extend(["-f", "state=closed"])
+        else:
+            run([
+                "gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/comments",
+                "-f", "body=The release check succeeded. The release is ready for review.",
+            ])
+            fields.extend(["-f", "state=open"])
         run(["gh", "api", "--method", "PATCH", f"repos/{repo}/issues/{number}", *fields])
     else:
         owner = os.environ["GITHUB_REPOSITORY_OWNER"]
