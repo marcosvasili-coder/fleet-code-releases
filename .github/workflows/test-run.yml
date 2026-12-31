@@ -93,7 +93,8 @@ jobs:
             packages)
               check "desktop runtime" 'sudo apt-get update -qq && sudo apt-get install -y -qq libsecret-1-dev pkg-config && vp run --filter @t3tools/desktop ensure:electron'
               check "release script tests" 'python3 -B .github/scripts/stage-preview-bundle.test.py && node --test .github/scripts/*.test.cjs'
-              check "package tests" "pnpm -r --no-bail --workspace-concurrency=4 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!t3code-relay' run test" ;;
+              check "package tests" "pnpm -r --no-bail --workspace-concurrency=4 --filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!t3code-relay' run test"
+              check "Nitro app tests" 'vp run --filter @t3tools/mobile-nitro test' ;;
             web-*)
               check "web tests" 'node apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium && vp run --filter @t3tools/web test --shard "${PART#web-}/2"' ;;
             server-*)
