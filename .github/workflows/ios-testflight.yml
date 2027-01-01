@@ -1,9 +1,9 @@
 name: iPhone TestFlight
 
 # Manual only. Builds the private source and uploads it to TestFlight. The App Store Connect key
-# is written only for the signing step and removed after it. No app file is kept here, and the
-# full log is uploaded encrypted. "compile_only" builds without the key or an upload. "fleet_next"
-# refuses an app that is not exactly the second one: its three bundle ids and its app group.
+# is written only for the two signing steps and removed after each. No app file is kept here, and the
+# full log is uploaded encrypted. "compile_only" builds without the key or an upload. Every app has to
+# be exactly the one asked for, the normal one or with "fleet_next" the second one.
 on:
   workflow_dispatch:
     inputs:
@@ -19,7 +19,9 @@ on:
 
 permissions: {}
 
-concurrency: testflight
+# One upload of an app at a time. GitHub drops a waiting run when another joins its group, so a
+# compile has a group of its own, and so has the second app.
+concurrency: ${{ inputs.compile_only && format('compile-{0}', github.run_id) || inputs.fleet_next && 'testflight-next' || 'testflight' }}
 
 jobs:
   testflight:
@@ -28,19 +30,9 @@ jobs:
     env:
       SHA: ${{ inputs.sha }}
       NODE_OPTIONS: --max-old-space-size=5120
+      # Only for the log, where the release script reads what a run was for.
+      COMPILE_ONLY: ${{ inputs.compile_only }}
       FLEET_NEXT: ${{ inputs.fleet_next }}
-      # Run with the path of the built app. Every bundle in it has to be signed for the one group.
-      CHECK_APP: |
-        set -euo pipefail
-        [ "$FLEET_NEXT" = true ] || exit 0
-        id="com.${GITHUB_REPOSITORY_OWNER%-coder}.fleetnext"
-        found=$(find "$1" \( -name '*.app' -o -name '*.appex' \) -type d | while read -r bundle; do
-          plutil -extract CFBundleIdentifier raw "$bundle/Info.plist"
-          codesign -d --entitlements - --xml "$bundle" 2>/dev/null | plutil -extract 'com\.apple\.security\.application-groups' json -o - - | tr -d '\\'; echo
-        done | sed '/^$/d' | sort)
-        want=$(printf '%s\n' "$id" "$id.share" "$id.widget" "[\"group.$id\"]" "[\"group.$id\"]" "[\"group.$id\"]" | sort)
-        [ "$found" = "$want" ] || { echo "this is not the second app"; exit 1; }
-        echo "checked: the second app's ids and group"
     defaults:
       run:
         shell: bash
@@ -74,27 +66,26 @@ jobs:
           bash Modules/T3Markdown/scripts/vendor.sh
           node scripts/preview-stream.ts
           vp exec nitro-ui prepare
+          # Nothing a package left for the later steps to load may reach them.
+          : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
       - name: Compile only
         if: inputs.compile_only
         run: |
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
           cd src/apps/mobile-nitro
           xcodebuild -project ios/ReactNitro.xcodeproj -scheme ReactNitro -configuration Release -destination generic/platform=iOS -derivedDataPath "$RUNNER_TEMP/derived" -IDEBuildingContinueBuildingAfterErrors=YES CODE_SIGNING_ALLOWED=NO build >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "build failed"; exit 1; }
+          # A local signature without an identity, so that the check reads what an upload would carry.
           app="$RUNNER_TEMP/derived/Build/Products/Release-iphoneos/ReactNitro.app"
-          if [ "$FLEET_NEXT" = true ]; then
-            # A local signature without an identity, so that the check reads what an upload would carry.
-            shopt -s nullglob
-            for framework in "$app"/Frameworks/*; do codesign -f -s - "$framework" >> "$RUNNER_TEMP/full.log" 2>&1; done
-            for bundle in "$app"/PlugIns/*.appex "$app"; do
-              name=$(basename "${bundle%.*}")
-              codesign -f -s - --entitlements "ios/$name/$name.entitlements" "$bundle" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "local signature failed"; exit 1; }
-            done
-          fi
-          bash -c "$CHECK_APP" check "$app"
-          echo "compiled, nothing uploaded"
-      - name: Build and upload
+          shopt -s nullglob
+          for framework in "$app"/Frameworks/*; do codesign -f -s - "$framework" >> "$RUNNER_TEMP/full.log" 2>&1; done
+          for bundle in "$app"/PlugIns/*.appex "$app"; do
+            name=$(basename "${bundle%.*}")
+            codesign -f -s - --entitlements "ios/$name/$name.entitlements" "$bundle" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "local signature failed"; exit 1; }
+          done
+          : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
+      - name: Archive
         if: ${{ !inputs.compile_only }}
-        env:
+        env: &key
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
@@ -105,10 +96,32 @@ jobs:
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
           auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
           cd src/apps/mobile-nitro
-          team=$(grep -m1 -oE 'DEVELOPMENT_TEAM = [A-Z0-9]+' ios/ReactNitro.xcodeproj/project.pbxproj | awk '{print $3}')
-          printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>teamID</key><string>%s</string><key>signingStyle</key><string>automatic</string><key>manageAppVersionAndBuildNumber</key><false/></dict></plist>' "$team" > "$RUNNER_TEMP/export.plist"
           xcodebuild -project ios/ReactNitro.xcodeproj -scheme ReactNitro -configuration Release -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/app.xcarchive" "${auth[@]}" archive >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "build failed"; exit 1; }
-          bash -c "$CHECK_APP" check "$RUNNER_TEMP/app.xcarchive/Products/Applications"
+          : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
+      # What is expected stands in the script itself: the job's variables can be changed by a package.
+      - name: Check which app it is
+        run: |
+          PATH=/usr/bin:/bin
+          id='com.${{ github.repository_owner }}'; id="${id%-coder}.${{ inputs.fleet_next && 'fleetnext' || 'fleetcode' }}"
+          built='${{ runner.temp }}/${{ inputs.compile_only && 'derived/Build/Products/Release-iphoneos/ReactNitro.app' || 'app.xcarchive/Products/Applications' }}'
+          # Every bundle in it, with its id and the groups in its signature.
+          found=$(find "$built" \( -name '*.app' -o -name '*.appex' \) -type d | while read -r bundle; do
+            groups=$(codesign -d --entitlements - --xml "$bundle" 2>/dev/null | plutil -extract 'com\.apple\.security\.application-groups' json -o - - | tr -d '\\') || groups=none
+            echo "$(plutil -extract CFBundleIdentifier raw "$bundle/Info.plist") $groups"
+          done | sort)
+          want=$(for bundle in "$id" "$id.share" "$id.widget"; do echo "$bundle [\"group.$id\"]"; done | sort)
+          [ "$found" = "$want" ] || { echo "not the app asked for"; exit 1; }
+          echo "this is the app asked for"
+      - name: Upload
+        if: ${{ !inputs.compile_only }}
+        env: *key
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"; trap 'rm -f "$key"' EXIT
+          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key"); unset ASC_KEY_P8
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          team=$(grep -m1 -oE 'DEVELOPMENT_TEAM = [A-Z0-9]+' src/apps/mobile-nitro/ios/ReactNitro.xcodeproj/project.pbxproj | awk '{print $3}')
+          printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>teamID</key><string>%s</string><key>signingStyle</key><string>automatic</string><key>manageAppVersionAndBuildNumber</key><false/></dict></plist>' "$team" > "$RUNNER_TEMP/export.plist"
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "upload failed"; exit 1; }
           echo "uploaded to TestFlight"
       - name: Lock the full log
