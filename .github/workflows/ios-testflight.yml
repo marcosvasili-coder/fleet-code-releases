@@ -2,13 +2,16 @@ name: iPhone TestFlight
 
 # Manual only. Builds the private source and uploads it to TestFlight. The App Store Connect key
 # is written only for the signing step and removed after it. No app file is kept here, and the
-# full log is uploaded encrypted.
+# full log is uploaded encrypted. "compile_only" builds without signing, the key or an upload.
 on:
   workflow_dispatch:
     inputs:
       sha:
         required: true
         type: string
+      compile_only:
+        default: false
+        type: boolean
 
 permissions: {}
 
@@ -51,7 +54,15 @@ jobs:
             cd apps/mobile-nitro
             bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare
           } > "$RUNNER_TEMP/full.log" 2>&1 < /dev/null || { echo "prepare failed"; exit 1; }
+      - name: Compile only
+        if: inputs.compile_only
+        run: |
+          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
+          cd src/apps/mobile-nitro
+          xcodebuild -project ios/ReactNitro.xcodeproj -scheme ReactNitro -configuration Release -destination generic/platform=iOS -derivedDataPath "$RUNNER_TEMP/derived" CODE_SIGNING_ALLOWED=NO build >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "build failed"; exit 1; }
+          echo "compiled, nothing signed or uploaded"
       - name: Build and upload
+        if: ${{ !inputs.compile_only }}
         env:
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
