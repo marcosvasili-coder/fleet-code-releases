@@ -81,6 +81,8 @@ jobs:
       - name: Compile only
         if: inputs.compile_only
         run: |
+          # The same as in Archive: a compile also shows that the build needs nothing else from it.
+          PATH=/usr/bin:/bin
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
           cd src/apps/mobile-nitro
           xcodebuild -project ios/ReactNitro.xcodeproj -scheme ReactNitro -configuration Release -destination generic/platform=iOS -derivedDataPath "$RUNNER_TEMP/derived" -IDEBuildingContinueBuildingAfterErrors=YES CODE_SIGNING_ALLOWED=NO build >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "build failed"; exit 1; }
@@ -93,7 +95,8 @@ jobs:
             codesign -f -s - --entitlements "ios/$name/$name.entitlements" "$bundle" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "local signature failed"; exit 1; }
           done
           : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
-      # From here on packages have run: -p takes no functions or start-up file from the variables.
+      # From here on packages have run, and can have put commands on the PATH: these steps use the system's
+      # only. -p takes no functions or start-up file from the variables.
       - name: Note the signing certificates
         id: before
         if: ${{ !inputs.compile_only }}
@@ -112,6 +115,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
+          PATH=/usr/bin:/bin
           [ -n "$ASC_KEY_P8" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] || { echo "signing key is missing"; exit 1; }
           key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX"); trap 'rm -f "$key"' EXIT
           printf '%s\n' "$ASC_KEY_P8" > "$key"; unset ASC_KEY_P8
@@ -139,6 +143,7 @@ jobs:
         shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
         env: *key
         run: |
+          PATH=/usr/bin:/bin
           key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX"); trap 'rm -f "$key"' EXIT
           printf '%s\n' "$ASC_KEY_P8" > "$key"; unset ASC_KEY_P8
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
@@ -161,6 +166,7 @@ jobs:
           PATH=/usr/bin:/bin
           left() { echo "::warning::$1, so this run may have left a signing certificate in the Apple account"; exit 0; }
           openssl() { env -i /usr/bin/openssl "$@"; }
+          jq() { env -i /usr/bin/jq "$@"; }
           b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
           seen=' ${{ steps.before.outputs.seen }} '
           identities=$(security find-identity -p codesigning) || left "the keychain could not be read"
