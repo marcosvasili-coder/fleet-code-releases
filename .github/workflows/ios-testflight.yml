@@ -46,10 +46,12 @@ jobs:
           echo "bad input"
           exit 1
       - name: Fetch source
+        id: source
         env:
           TOKEN: ${{ secrets.M3CODE_READ_TOKEN }}
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad input"; exit 1; }
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
           [ -n "$TOKEN" ] || { echo "read token is missing"; exit 1; }
           git init -q src; cd src
           git config core.autocrlf false; git config core.longpaths true
@@ -91,7 +93,7 @@ jobs:
             codesign -f -s - --entitlements "ios/$name/$name.entitlements" "$bundle" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "local signature failed"; exit 1; }
           done
           : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
-      # These two steps run after packages did: -p takes no functions or start-up file from the variables.
+      # From here on packages have run: -p takes no functions or start-up file from the variables.
       - name: Note the signing certificates
         id: before
         if: ${{ !inputs.compile_only }}
@@ -104,14 +106,15 @@ jobs:
           printf 'seen=%s\nnoted=yes\n' "$seen" >> "$GITHUB_OUTPUT"
       - name: Archive
         if: ${{ !inputs.compile_only }}
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
         env: &key
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           [ -n "$ASC_KEY_P8" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] || { echo "signing key is missing"; exit 1; }
-          key="$RUNNER_TEMP/AuthKey.p8"; trap 'rm -f "$key"' EXIT
-          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key"); unset ASC_KEY_P8
+          key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX"); trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$ASC_KEY_P8" > "$key"; unset ASC_KEY_P8
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
           auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
           cd src/apps/mobile-nitro
@@ -133,10 +136,11 @@ jobs:
           echo "this is the app asked for"
       - name: Upload
         if: ${{ !inputs.compile_only }}
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
         env: *key
         run: |
-          key="$RUNNER_TEMP/AuthKey.p8"; trap 'rm -f "$key"' EXIT
-          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key"); unset ASC_KEY_P8
+          key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX"); trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$ASC_KEY_P8" > "$key"; unset ASC_KEY_P8
           export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
           auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
           team=$(grep -m1 -oE 'DEVELOPMENT_TEAM = [A-Z0-9]+' src/apps/mobile-nitro/ios/ReactNitro.xcodeproj/project.pbxproj | awk '{print $3}')
@@ -144,8 +148,9 @@ jobs:
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "upload failed"; exit 1; }
           echo "uploaded to TestFlight"
       # Xcode makes a development certificate on every new machine, and its private key is lost with the
-      # machine. Only that one is revoked: it is in this keychain with its key, was not before signing, and
-      # Apple's copy is the same file. Trouble here is a warning, since the app may have been sent.
+      # machine. Only that one is revoked: it is in this keychain with its key, was not before signing,
+      # Apple's copy is the same file, and it was issued in this run. The 15 minutes are for clocks, and for
+      # Apple dating a certificate back. Trouble here is a warning, since the app may have been sent.
       - name: Revoke this run's signing certificate
         if: ${{ always() && steps.before.outputs.noted == 'yes' }}
         continue-on-error: true
@@ -163,9 +168,9 @@ jobs:
           for hash in $(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Apple Development: Created via API .*/\1/p' <<< "$identities" | sort -u); do
             [[ "$seen" == *" $hash "* ]] || made+=("$hash")
           done
-          [ "${#made[@]}" -gt 0 ] || { echo "no signing certificate was made here"; exit 0; }
+          [ "${#made[@]}" -gt 0 ] || left "no new signing certificate is in this run's keychain"
 
-          key=$(umask 077; mktemp "$RUNNER_TEMP/revoke-key.XXXXXXXX") || left "no file for the key"
+          key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX") || left "no file for the key"
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$ASC_KEY_P8" > "$key"; unset ASC_KEY_P8
           now=$(date +%s)
@@ -183,13 +188,17 @@ jobs:
           answer=$(apple GET '?limit=200') || left "Apple could not be reached"
           [ "${answer##*$'\n'}" = 200 ] || left "Apple did not list the certificates (${answer##*$'\n'})"
           listed=$(jq -r '.data[]? | select(.attributes.certificateType == "DEVELOPMENT") | "\(.id) \(.attributes.certificateContent)"' <<< "${answer%$'\n'*}") || left "Apple's list could not be read"
+          earliest=$(jq -rn '${{ steps.source.outputs.started }} - 900 | strftime("%y%m%d%H%M%S")') || left "the start of this run is not known"
           failed=''
           for hash in "${made[@]}"; do
             id=$(while read -r one content; do
               sum=$(base64 -d <<< "$content" 2>/dev/null | openssl dgst -sha1 | sed 's/.*= *//' | tr a-f A-F) || continue
-              if [ "$sum" = "$hash" ]; then echo "$one"; fi
+              # The first date in a certificate is the one it is valid from.
+              if [ "$sum" = "$hash" ]; then echo "$one $(base64 -d <<< "$content" | openssl asn1parse -inform DER | sed -n 's/.*UTCTIME *://p' | tr '\n' ' ')"; fi
             done <<< "$listed")
-            [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { failed="this run's certificate is not in Apple's list"; continue; }
+            [[ "$id" =~ ^([A-Za-z0-9]+)\ ([0-9]{12})Z\ [0-9]{12}Z\ $ ]] || { failed="the new certificate in this keychain is not in Apple's list"; continue; }
+            id=${BASH_REMATCH[1]}
+            [[ ! "${BASH_REMATCH[2]}" < "$earliest" ]] || { failed="the new certificate in this keychain is older than this run and was not revoked"; continue; }
             answer=$(apple DELETE "/$id") || { failed="Apple could not be reached"; continue; }
             # 404: an answer was lost and the request repeated.
             case "${answer##*$'\n'}" in
