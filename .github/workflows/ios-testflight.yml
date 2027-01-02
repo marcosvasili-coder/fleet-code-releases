@@ -1,7 +1,8 @@
 name: iPhone TestFlight
 
 # Manual only. Builds the private source and uploads it to TestFlight. The App Store Connect key
-# is written only for the two signing steps and removed after each. No app file is kept here, and the
+# is written only for the two signing steps and the one that removes the certificate, and removed
+# after each. No app file is kept here, and the
 # full log is uploaded encrypted. "compile_only" builds without the key or an upload. Every app has to
 # be exactly the one asked for, the normal one or with "fleet_next" the second one.
 on:
@@ -20,8 +21,8 @@ on:
 permissions: {}
 
 # One upload of an app at a time. GitHub drops a waiting run when another joins its group, so a
-# compile has a group of its own, and so has the second app.
-concurrency: ${{ inputs.compile_only && format('compile-{0}', github.run_id) || inputs.fleet_next && 'testflight-next' || 'testflight' }}
+# compile has a group of its own, and so have a second attempt, which is refused, and the second app.
+concurrency: ${{ (inputs.compile_only || github.run_attempt > 1) && format('alone-{0}', github.run_id) || inputs.fleet_next && 'testflight-next' || 'testflight' }}
 
 jobs:
   testflight:
@@ -37,6 +38,13 @@ jobs:
       run:
         shell: bash
     steps:
+      # The first attempt may have sent the app. "bad input" is what the release script knows as not sent.
+      - name: Refuse to upload again
+        if: ${{ !inputs.compile_only && github.run_attempt > 1 }}
+        run: |
+          echo "an upload cannot be run again, start a new run instead"
+          echo "bad input"
+          exit 1
       - name: Fetch source
         env:
           TOKEN: ${{ secrets.M3CODE_READ_TOKEN }}
@@ -83,6 +91,17 @@ jobs:
             codesign -f -s - --entitlements "ios/$name/$name.entitlements" "$bundle" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "local signature failed"; exit 1; }
           done
           : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
+      # These two steps run after packages did: -p takes no functions or start-up file from the variables.
+      - name: Note the signing certificates
+        id: before
+        if: ${{ !inputs.compile_only }}
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+        run: |
+          PATH=/usr/bin:/bin
+          identities=$(security find-identity -p codesigning) || { echo "::warning::the keychain could not be read, so this run will leave its signing certificate in the Apple account"; exit 0; }
+          seen=$(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) .*/\1/p' <<< "$identities" | sort -u | tr '\n' ' ')
+          for hash in $seen; do echo "::add-mask::$hash"; done
+          printf 'seen=%s\nnoted=yes\n' "$seen" >> "$GITHUB_OUTPUT"
       - name: Archive
         if: ${{ !inputs.compile_only }}
         env: &key
@@ -124,6 +143,61 @@ jobs:
           printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>teamID</key><string>%s</string><key>signingStyle</key><string>automatic</string><key>manageAppVersionAndBuildNumber</key><false/></dict></plist>' "$team" > "$RUNNER_TEMP/export.plist"
           xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "upload failed"; exit 1; }
           echo "uploaded to TestFlight"
+      # Xcode makes a development certificate on every new machine, and its private key is lost with the
+      # machine. Only that one is revoked: it is in this keychain with its key, was not before signing, and
+      # Apple's copy is the same file. Trouble here is a warning, since the app may have been sent.
+      - name: Revoke this run's signing certificate
+        if: ${{ always() && steps.before.outputs.noted == 'yes' }}
+        continue-on-error: true
+        timeout-minutes: 10
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+        env: *key
+        run: |
+          PATH=/usr/bin:/bin
+          left() { echo "::warning::$1, so this run may have left a signing certificate in the Apple account"; exit 0; }
+          openssl() { env -i /usr/bin/openssl "$@"; }
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          seen=' ${{ steps.before.outputs.seen }} '
+          identities=$(security find-identity -p codesigning) || left "the keychain could not be read"
+          made=()
+          for hash in $(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Apple Development: Created via API .*/\1/p' <<< "$identities" | sort -u); do
+            [[ "$seen" == *" $hash "* ]] || made+=("$hash")
+          done
+          [ "${#made[@]}" -gt 0 ] || { echo "no signing certificate was made here"; exit 0; }
+
+          key=$(umask 077; mktemp "$RUNNER_TEMP/revoke-key.XXXXXXXX") || left "no file for the key"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$ASC_KEY_P8" > "$key"; unset ASC_KEY_P8
+          now=$(date +%s)
+          jwt=$(printf '{"alg":"ES256","kid":"%s","typ":"JWT"}' "$ASC_KEY_ID" | b64url).$(printf '{"iss":"%s","iat":%d,"exp":%d,"aud":"appstoreconnect-v1"}' "$ASC_ISSUER_ID" "$now" "$((now + 900))" | b64url)
+          # OpenSSL wraps the two halves of the signature; a token has them bare, 32 bytes each.
+          signature=$(printf %s "$jwt" | openssl dgst -sha256 -sign "$key" 2>/dev/null | openssl asn1parse -inform DER 2>/dev/null | sed -n 's/.*INTEGER *://p' |
+            while read -r half; do printf '%64s' "$half"; done | tr ' ' 0 | xxd -r -p | b64url) || left "the key could not sign"
+          rm -f "$key"
+          [ "${#signature}" = 86 ] || left "the key could not sign"
+          # Prints the answer and, on a last line, its status.
+          apple() {
+            printf 'header = "Authorization: Bearer %s"\n' "$jwt.$signature" |
+              env -i /usr/bin/curl -q -s -K - --max-time 60 --retry 3 -w '\n%{http_code}' -X "$1" "https://api.appstoreconnect.apple.com/v1/certificates$2"
+          }
+          answer=$(apple GET '?limit=200') || left "Apple could not be reached"
+          [ "${answer##*$'\n'}" = 200 ] || left "Apple did not list the certificates (${answer##*$'\n'})"
+          listed=$(jq -r '.data[]? | select(.attributes.certificateType == "DEVELOPMENT") | "\(.id) \(.attributes.certificateContent)"' <<< "${answer%$'\n'*}") || left "Apple's list could not be read"
+          failed=''
+          for hash in "${made[@]}"; do
+            id=$(while read -r one content; do
+              sum=$(base64 -d <<< "$content" 2>/dev/null | openssl dgst -sha1 | sed 's/.*= *//' | tr a-f A-F) || continue
+              if [ "$sum" = "$hash" ]; then echo "$one"; fi
+            done <<< "$listed")
+            [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { failed="this run's certificate is not in Apple's list"; continue; }
+            answer=$(apple DELETE "/$id") || { failed="Apple could not be reached"; continue; }
+            # 404: an answer was lost and the request repeated.
+            case "${answer##*$'\n'}" in
+              204 | 404) echo "this run's signing certificate is revoked" ;;
+              *) failed="Apple did not revoke this run's certificate (${answer##*$'\n'})" ;;
+            esac
+          done
+          [ -z "$failed" ] || left "$failed"
       - name: Lock the full log
         if: always()
         run: |
