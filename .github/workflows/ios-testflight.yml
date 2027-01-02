@@ -92,10 +92,13 @@ jobs:
               fi
             done < <(find ios -name Info.plist -print0)
             pod install --project-directory=ios
+            # The build scripts read it here, since signing runs without Node on the PATH.
+            printf 'export NODE_BINARY=%q\n' "$(node -p process.execPath)" > ios/.xcode.env.local
           ) > "$RUNNER_TEMP/full.log" 2>&1
           # Nothing a package left for the later steps to load may reach them.
           : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
-      # From here on packages have run: -p takes no functions or start-up file from the variables.
+      # From here on packages have run, and can have put commands on the PATH: these steps use the system's
+      # only. -p takes no functions or start-up file from the variables.
       - name: Note the signing certificates
         id: before
         shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
@@ -119,6 +122,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
+          PATH=/usr/bin:/bin
           set -euo pipefail
           (
             umask 077
@@ -188,6 +192,7 @@ jobs:
           PATH=/usr/bin:/bin
           left() { echo "::warning::$1, so this run may have left a signing certificate in the Apple account"; exit 0; }
           openssl() { env -i /usr/bin/openssl "$@"; }
+          jq() { env -i /usr/bin/jq "$@"; }
           b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
           seen=' ${{ steps.before.outputs.seen }} '
           identities=$(security find-identity -p codesigning) || left "the keychain could not be read"
