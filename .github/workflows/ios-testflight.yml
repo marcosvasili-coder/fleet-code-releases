@@ -13,18 +13,17 @@ on:
         description: iPhone app to upload
         type: choice
         options:
-          - nitro
           - legacy
-        default: nitro
+        required: true
       legacy_build:
         description: Build number for the older app
         type: string
 
 permissions: {}
 
-# One upload of an app at a time: the new app shares its group with the copy of this file on main. GitHub
-# drops a waiting run when another joins its group, so a second attempt, which is refused, has its own.
-concurrency: ${{ github.run_attempt > 1 && format('alone-{0}', github.run_id) || inputs.app == 'legacy' && 'testflight-legacy' || 'testflight' }}
+# One upload of the older app at a time; the other apps are sent from main only. GitHub drops a waiting
+# run when another joins its group, so a run that is refused has its own.
+concurrency: ${{ (github.run_attempt > 1 || inputs.app != 'legacy') && format('alone-{0}', github.run_id) || 'testflight-legacy' }}
 
 jobs:
   testflight:
@@ -38,20 +37,22 @@ jobs:
         shell: bash
     steps:
       # The first attempt may have sent the app. "bad input" is what the release script knows as not sent.
-      - name: Refuse to upload again
-        if: ${{ github.run_attempt > 1 }}
+      - name: Refuse another app, and to upload again
+        if: ${{ github.run_attempt > 1 || inputs.app != 'legacy' }}
         env:
           # Only for the log, where the release script reads that this was the older app.
           BUILD_NUMBER: ${{ inputs.app == 'legacy' && inputs.legacy_build || '' }}
         run: |
-          echo "an upload cannot be run again, start a new run instead"
+          echo "only the older app is sent from this branch, and an upload cannot be run again: start a new run"
           echo "bad input"
           exit 1
       - name: Fetch source
+        id: source
         env:
           TOKEN: ${{ secrets.M3CODE_READ_TOKEN }}
         run: |
           [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "bad input"; exit 1; }
+          echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
           [ -n "$TOKEN" ] || { echo "read token is missing"; exit 1; }
           git init -q src; cd src
           git config core.autocrlf false; git config core.longpaths true
@@ -63,47 +64,7 @@ jobs:
         with:
           node-version-file: src/package.json
           package-manager-cache: false
-      - name: Prepare
-        if: inputs.app == 'nitro'
-        run: |
-          cd src
-          {
-            npm i -g bun "pnpm@$(node -p 'require("./package.json").packageManager.split("@")[1].split("+")[0]')"
-            pnpm install --frozen-lockfile
-            export PATH="$PWD/node_modules/.bin:$PATH"
-            cd apps/mobile-nitro
-            bash Modules/T3Markdown/scripts/vendor.sh && node scripts/preview-stream.ts && vp exec nitro-ui prepare
-          } > "$RUNNER_TEMP/full.log" 2>&1 < /dev/null || { echo "prepare failed"; exit 1; }
-      # These two steps run after packages did: -p takes no functions or start-up file from the variables.
-      - name: Note the signing certificates
-        id: before
-        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
-        run: |
-          PATH=/usr/bin:/bin
-          identities=$(security find-identity -p codesigning) || { echo "::warning::the keychain could not be read, so this run will leave its signing certificate in the Apple account"; exit 0; }
-          seen=$(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) .*/\1/p' <<< "$identities" | sort -u | tr '\n' ' ')
-          for hash in $seen; do echo "::add-mask::$hash"; done
-          printf 'seen=%s\nnoted=yes\n' "$seen" >> "$GITHUB_OUTPUT"
-      - name: Build and upload
-        if: inputs.app == 'nitro'
-        env:
-          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
-          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
-        run: |
-          [ -n "$ASC_KEY_P8" ] && [ -n "$ASC_KEY_ID" ] && [ -n "$ASC_ISSUER_ID" ] || { echo "signing key is missing"; exit 1; }
-          key="$RUNNER_TEMP/AuthKey.p8"; trap 'rm -f "$key"' EXIT
-          (umask 077; printf '%s\n' "$ASC_KEY_P8" > "$key")
-          export DEVELOPER_DIR="$(ls -d /Applications/Xcode_27*.app | sort -V | tail -1)/Contents/Developer"
-          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
-          cd src/apps/mobile-nitro
-          team=$(grep -m1 -oE 'DEVELOPMENT_TEAM = [A-Z0-9]+' ios/ReactNitro.xcodeproj/project.pbxproj | awk '{print $3}')
-          printf '<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>method</key><string>app-store-connect</string><key>destination</key><string>upload</string><key>teamID</key><string>%s</string><key>signingStyle</key><string>automatic</string><key>manageAppVersionAndBuildNumber</key><false/></dict></plist>' "$team" > "$RUNNER_TEMP/export.plist"
-          xcodebuild -project ios/ReactNitro.xcodeproj -scheme ReactNitro -configuration Release -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/app.xcarchive" "${auth[@]}" archive >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "build failed"; exit 1; }
-          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/app.xcarchive" -exportPath "$RUNNER_TEMP/export" -exportOptionsPlist "$RUNNER_TEMP/export.plist" "${auth[@]}" >> "$RUNNER_TEMP/full.log" 2>&1 || { echo "upload failed"; exit 1; }
-          echo "uploaded to TestFlight"
       - name: Prepare older app
-        if: inputs.app == 'legacy'
         env:
           BUILD_NUMBER: ${{ inputs.legacy_build }}
           APP_VARIANT: production
@@ -132,8 +93,20 @@ jobs:
             done < <(find ios -name Info.plist -print0)
             pod install --project-directory=ios
           ) > "$RUNNER_TEMP/full.log" 2>&1
+          # Nothing a package left for the later steps to load may reach them.
+          : > "$GITHUB_ENV"; : > "$GITHUB_PATH"
+      # From here on packages have run: -p takes no functions or start-up file from the variables.
+      - name: Note the signing certificates
+        id: before
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
+        run: |
+          PATH=/usr/bin:/bin
+          identities=$(security find-identity -p codesigning) || { echo "::warning::the keychain could not be read, so this run will leave its signing certificate in the Apple account"; exit 0; }
+          seen=$(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) .*/\1/p' <<< "$identities" | sort -u | tr '\n' ' ')
+          for hash in $seen; do echo "::add-mask::$hash"; done
+          printf 'seen=%s\nnoted=yes\n' "$seen" >> "$GITHUB_OUTPUT"
       - name: Sign and upload older app
-        if: inputs.app == 'legacy'
+        shell: /bin/bash --noprofile --norc -p -eo pipefail {0}
         env:
           BUILD_NUMBER: ${{ inputs.legacy_build }}
           APP_VARIANT: production
@@ -199,8 +172,9 @@ jobs:
           ) >> "$RUNNER_TEMP/full.log" 2>&1
           echo "Uploaded older app build $BUILD_NUMBER to TestFlight"
       # Xcode makes a development certificate on every new machine, and its private key is lost with the
-      # machine. Only that one is revoked: it is in this keychain with its key, was not before signing, and
-      # Apple's copy is the same file. Trouble here is a warning, since the app may have been sent.
+      # machine. Only that one is revoked: it is in this keychain with its key, was not before signing,
+      # Apple's copy is the same file, and it was issued in this run. The 15 minutes are for clocks, and for
+      # Apple dating a certificate back. Trouble here is a warning, since the app may have been sent.
       - name: Revoke this run's signing certificate
         if: ${{ always() && steps.before.outputs.noted == 'yes' }}
         continue-on-error: true
@@ -221,9 +195,9 @@ jobs:
           for hash in $(sed -nE 's/^ *[0-9]+\) ([0-9A-F]{40}) "Apple Development: Created via API .*/\1/p' <<< "$identities" | sort -u); do
             [[ "$seen" == *" $hash "* ]] || made+=("$hash")
           done
-          [ "${#made[@]}" -gt 0 ] || { echo "no signing certificate was made here"; exit 0; }
+          [ "${#made[@]}" -gt 0 ] || left "no new signing certificate is in this run's keychain"
 
-          key=$(umask 077; mktemp "$RUNNER_TEMP/revoke-key.XXXXXXXX") || left "no file for the key"
+          key=$(mktemp "$RUNNER_TEMP/key.XXXXXXXX") || left "no file for the key"
           trap 'rm -f "$key"' EXIT
           printf '%s\n' "$ASC_KEY_P8" > "$key"; unset ASC_KEY_P8
           now=$(date +%s)
@@ -241,13 +215,17 @@ jobs:
           answer=$(apple GET '?limit=200') || left "Apple could not be reached"
           [ "${answer##*$'\n'}" = 200 ] || left "Apple did not list the certificates (${answer##*$'\n'})"
           listed=$(jq -r '.data[]? | select(.attributes.certificateType == "DEVELOPMENT") | "\(.id) \(.attributes.certificateContent)"' <<< "${answer%$'\n'*}") || left "Apple's list could not be read"
+          earliest=$(jq -rn '${{ steps.source.outputs.started }} - 900 | strftime("%y%m%d%H%M%S")') || left "the start of this run is not known"
           failed=''
           for hash in "${made[@]}"; do
             id=$(while read -r one content; do
               sum=$(base64 -d <<< "$content" 2>/dev/null | openssl dgst -sha1 | sed 's/.*= *//' | tr a-f A-F) || continue
-              if [ "$sum" = "$hash" ]; then echo "$one"; fi
+              # The first date in a certificate is the one it is valid from.
+              if [ "$sum" = "$hash" ]; then echo "$one $(base64 -d <<< "$content" | openssl asn1parse -inform DER | sed -n 's/.*UTCTIME *://p' | tr '\n' ' ')"; fi
             done <<< "$listed")
-            [[ "$id" =~ ^[A-Za-z0-9]+$ ]] || { failed="this run's certificate is not in Apple's list"; continue; }
+            [[ "$id" =~ ^([A-Za-z0-9]+)\ ([0-9]{12})Z\ [0-9]{12}Z\ $ ]] || { failed="the new certificate in this keychain is not in Apple's list"; continue; }
+            id=${BASH_REMATCH[1]}
+            [[ ! "${BASH_REMATCH[2]}" < "$earliest" ]] || { failed="the new certificate in this keychain is older than this run and was not revoked"; continue; }
             answer=$(apple DELETE "/$id") || { failed="Apple could not be reached"; continue; }
             # 404: an answer was lost and the request repeated.
             case "${answer##*$'\n'}" in
